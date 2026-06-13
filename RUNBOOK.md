@@ -2,82 +2,96 @@
 
 `wgs.py` is a single-file CLI that runs the staged pipeline in `DESIGN.md`. Each stage writes a
 new immutable file and is skipped on re-run once done (resume). Config is `config.toml`.
+Reference databases live on an external drive prepared by `download.sh`; `wgs` reads them in
+place (`--db PATH`) and copies nothing locally.
 
 ## Setup (one-time)
 ```
 python3 -m venv .venv
 .venv/bin/python -m pip install rich     # sole dependency (Homebrew python is PEP-668 managed)
 ```
-Run everything as `.venv/bin/python wgs.py …` (or `source .venv/bin/activate` first).
+`rich` is optional — without it the CLI degrades to plain text. Run everything as
+`.venv/bin/python wgs.py …` (or `source .venv/bin/activate` first).
 
 ## Pipeline shape
 ```
-Keoni:  align → deepvariant → norm → vep → annotate → load → flag
-J:      (DRAGEN VCF) ─────────────────→ norm → vep → annotate → load → flag
+Keoni:  align → deepvariant → annotate
+J / R:  (DRAGEN VCF) ─────────→ annotate          # enter at annotate, via raw_vcf
 ```
-- **norm.vcf.gz** and **vep.vcf.gz** are durable checkpoints (VEP is the ~2 h expensive pass).
-- **annotate** layers ClinVar `[+ gnomAD]` onto the VEP VCF (`bcftools annotate`) and writes
-  **`annot/{key}.annotated.vcf.gz`** — the canonical, portable annotated VCF, with a provenance
-  header (`##wgs_date / _reference / _vep / _clinvar / _gnomad / _bcftools`). Adding gnomAD later
-  re-runs only `annotate`+`load`+`flag`, never VEP.
-- **load** streams `bcftools +split-vep annotated.vcf.gz | ingest` → all variants land in
-  **`report/variants.db`** (SQLite), one atomic transaction (no flattened TSV file).
-- **flag** is a cheap SQL pass computing `in_bucket_a / in_bucket_b / panel / rule /
-  priority_score` from `[filter]` + `[panels]`. "Filtering" = querying those flags.
+- **`align`** → `align/{key}.markdup.cram` — minimap2 (smoke) or bwa (accuracy), sort + markdup.
+- **`deepvariant`** → `vcf/{key}.dv.vcf.gz` (+ gVCF) — Metal build, `--model_type=WGS`.
+- **`annotate`** → `annot/{key}.annotated.vcf.gz` — one stage, two internal steps:
+  1. `bcftools norm -m -any` | **VEP** (cache + ClinVar via `--custom`) → temp VEP VCF (~2 h).
+  2. **gnomAD overlay**: per-chromosome `bcftools annotate` pulling all ~240 gnomAD fields
+     (`gnomADg_*`) → the final VCF. With `use_gnomad = false` the VEP temp is the output
+     (ClinVar-only, e.g. drive unplugged).
+
+The annotated VCF is the deliverable — no filtering, no database, no flattened table (see
+DESIGN §7). A downstream agent layer reads it directly (e.g. `bcftools +split-vep`).
 
 ## Commands
 ```
-wgs status                         # every sample × stage: DONE / PENDING / BLOCKED(why) / size
-wgs setup  [--yes] [--only ID] [--from ID] [--dry-run]   # installs + reference downloads
-wgs run --sample KEY [--all | --from ID | --only ID] [--yes] [--dry-run] [--force]
-wgs validate --sample Keoni.minimap2
+wgs                                # no args → prints help
+wgs --help                         # full help with examples
+wgs status [--sample KEY]          # every sample × stage: DONE / PENDING / BLOCKED(why) / size
+wgs db                             # is the reference drive mounted & complete? present/size table
+wgs run --sample KEY [--only ID | --from ID] [--yes] [--dry-run] [--force]
+wgs setup [--yes] [--only ID] [--from ID] [--dry-run]   # host tools — macOS/Homebrew only
 wgs logs ID [--sample KEY]         # tail the latest per-stage logfile
+wgs --db /Volumes/OtherDrive/db run --sample KEY        # point at a different DB drive
 ```
-Sample keys: `Keoni.minimap2`, `Keoni.bwa`, `Jonathan`, `Rachel`.
-`run` prompts before each stage (`y`/`N`/`a`=all/`q`=quit); `--yes` skips prompts.
-Long stages show a live panel: elapsed, output size + growth rate, last tool stderr line.
-Full logs in `logs/<sample>.<stage>.<ts>.log`; success markers in `logs/meta/`.
+Sample keys: `Keoni.minimap2`, `Keoni.bwa`, `Jonathan`, `Rachel`. Stage IDs: `align`,
+`deepvariant`, `annotate` (and setup: `brew_bwa`, `vep_software`, `brew_dv`).
 
-## Querying the agent DB
-```
-sqlite3 report/variants.db "SELECT * FROM variants WHERE sample='Jonathan' AND in_bucket_a"
-sqlite3 report/variants.db "SELECT * FROM variants WHERE gnomADg_AF < 1e-4 AND panel='longevity'"
-```
-One `variants` table, all samples (column `sample`), all annotated variants. Agents read rows and
-write back `research_summary` / `confidence` / `sources`. **Re-running `load` preserves those and
-the flag columns** (upsert refreshes annotation columns only).
+`run` prompts before each stage (`y`/`N`/`a`=all/`q`=quit); `--yes` skips prompts. `--force`
+redoes a DONE stage, archiving the old output to `.bak-<ts>`. `--dry-run` prints the exact
+commands and runs nothing. Long stages show a live panel: elapsed, output size + growth rate,
+last tool stderr line. Full logs in `logs/<sample>.<stage>.<ts>.log`; success markers in
+`logs/meta/`.
 
-## Current state (2026-06-01)
-- ✅ ref FASTA, ClinVar (chr-prefixed + normalized), **VEP 115 built from source**.
-- ⏳ VEP cache (~25 GB) downloading over Ensembl FTP (~3 MB/s).
-- ✅ Jonathan `norm` (1.56M variants). ⚠️ **Rachel's VCF is corrupt — re-sync needed.**
-- gnomAD deferred: `[reference].use_gnomad = false`. Layer it in later (see below) with no rework.
+## Reading the annotated VCF
+```
+# pull a flat table of the columns an agent cares about
+bcftools +split-vep annot/Jonathan.annotated.vcf.gz \
+  -f '%CHROM\t%POS\t%REF\t%ALT\t%SYMBOL\t%Consequence\t%HGVSp\t%Existing_variation\t%CLNSIG[\t%GT\t%DP]\n' -d
+
+# rare + ClinVar-flagged, as an ad-hoc slice
+bcftools view -i 'INFO/gnomADg_AF<1e-4' annot/Jonathan.annotated.vcf.gz | bcftools +split-vep -f '...' -d
+```
+ClinVar fields (`CLNSIG`/`CLNREVSTAT`/`CLNDN`/`ALLELEID`) live in the VEP CSQ; gnomAD fields are
+INFO keys prefixed `gnomADg_`.
+
+## Current state
+- ✅ End-to-end proven: Keoni's full annotated VCF built (7.8 GB, ~5.98M variants, all 240
+  gnomAD fields + 4 ClinVar CSQ fields; APOE het 0/1 DP=48 AF≈15.7%).
+- ✅ Drive `/Volumes/Untitled/db` provisioned: reference (+faidx+mmi), VEP 115 cache, ClinVar
+  (chr-renamed + normalized), gnomAD v4.1 genomes (24 per-chrom files). `wgs db` confirms.
+- ⬜ bwa index not built (optional — needed only for `Keoni.bwa`): `download.sh bwa-index`.
+- ⚠️ Rachel's DRAGEN VCF was corrupt on an earlier sync — re-verify before `wgs run --sample Rachel`.
 
 ## Recommended next steps
-1. When the cache finishes: `wgs run --sample Jonathan` → `report/variants.db` with ClinVar
-   buckets. (Keoni needs R2 synced + align/call first; R2 was still syncing.)
-2. Re-sync Rachel's VCF, then `wgs run --sample Rachel`.
-3. `wgs validate --sample Keoni.minimap2` against the oracle (stub — implement xlsx rsID join).
-
-## Adding gnomAD later (no re-run of VEP)
-gnomAD v4.1 full is **~185 GB exomes + ~524 GB genomes** — needs external storage (won't fit the
-internal disk). Plan: put the DBs on an external SSD, point `[reference].gnomad_name` at it, build
-the `gnomad` setup stage to download + **normalize** + rename `INFO/AF→gnomADg_AF`, set
-`use_gnomad = true`, then `wgs run --sample KEY --only load --force` + `--only flag`. VEP is never
-re-run — `load` just adds the gnomAD `bcftools annotate` segment to its pipe.
-
-## Open config items
-- **`[reference].gnomad_url`** empty + `use_gnomad=false` — fill when storage is sorted.
-- **`[deepvariant].brew_tap`** — confirm the exact tap in the Lambda-Biolab README (Keoni align/call).
-- **`validate`** is a stub — implement the xlsx rsID intersection against `variants`.
+1. `wgs run --sample Jonathan` → `annot/Jonathan.annotated.vcf.gz` (annotate-only, ~2–3 h).
+2. Re-sync/verify Rachel's VCF, then `wgs run --sample Rachel`.
+3. For the accuracy-grade Keoni: `download.sh bwa-index`, then `wgs run --sample Keoni.bwa`.
+4. Validate against the oracle: intersect `keoni_annotated.xlsx` rsIDs with the annotated VCF
+   (DESIGN §11).
 
 ## Notes
+- **Drive:** if `wgs db` shows ✗ / "not mounted", plug the drive in or pass `--db PATH`. The
+  default root is `config.toml` `[db].root`. Provision a fresh drive with `download.sh all`
+  (gnomAD makes that a multi-day run; do `reference`/`vep`/`clinvar` first).
 - **Disk:** per-stage free-space preflight (need + 10 GB margin). The bwa accuracy run adds a
   second CRAM — delete the minimap2 CRAM after smoke-validation if tight.
-- **DeepVariant:** `make_examples` is interrupt-unsafe — the runner wipes `work/dv_<key>/` before a
-  (re)run; postprocess pinned to `--cpus 1` via `[compute].dv_postprocess_cpus`.
+- **DeepVariant:** `make_examples` is interrupt-unsafe — the runner wipes `work/dv_<key>/` before
+  a (re)run; postprocess pinned to `--cpus 1` via `[compute].dv_postprocess_cpus` (mandatory —
+  the Metal build segfaults otherwise).
 - **VEP install** (Apple Silicon, encoded in the `vep_software` setup stage): not brew/bioconda —
   git-clone + `INSTALL.pl` with `C_INCLUDE_PATH=/opt/homebrew/include` (lzma), then
-  `install_name_tool` re-points the HTS/Faidx bundles at the arm64 htslib; invoke by absolute path.
-- **Panels/thresholds** live in `config.toml` (`[filter]`, `[panels]`) — edit and
-  `wgs run --sample KEY --only flag --force` to re-flag instantly (no re-annotation).
+  `install_name_tool` re-points the HTS/Faidx bundles at the arm64 htslib; invoked by absolute
+  path (system Perl is hardened).
+- **Setup stages are macOS-only** (Homebrew + the Apple-Silicon VEP/DeepVariant builds). On
+  Linux, install bwa / samtools / bcftools / VEP / DeepVariant however you like; the pipeline
+  stages themselves are platform-agnostic.
+- **gnomAD toggle:** `[reference].use_gnomad = false` annotates ClinVar-only (skips the overlay) —
+  useful when the drive is detached. Set it back to `true` and re-run `--only annotate --force`
+  to layer gnomAD back in.
