@@ -1,0 +1,87 @@
+# wgs.py configuration — paths, compute, reference databases, samples.
+# Read at runtime with Python's stdlib tomllib. Edit freely.
+
+[paths]
+root   = "/Users/koeng/sequencing"
+align  = "align"
+work   = "work"
+vcf    = "vcf"
+annot  = "annot"
+logs   = "logs"
+
+[compute]
+threads             = 8     # of 10 cores — leave headroom for the OS / progress polling
+sort_mem_per_thread = "2G"  # samtools sort: 8 * 2G = 16G < 32G RAM
+dv_shards           = 8     # DeepVariant make_examples shards
+dv_postprocess_cpus = 1     # MANDATORY — Lambda Metal build segfaults with >1 here
+
+[db]
+# Root of ALL reference databases, in the layout produced by the drive's download.sh
+# (reference/, vep/, clinvar/, gnomad/). wgs reads them IN PLACE — nothing is copied locally.
+# Point this at wherever you ran download.sh; override per-run with `wgs run --db PATH`.
+root = "/Volumes/Untitled/db"
+
+[reference]
+# Paths are relative to [db].root and match download.sh's layout. Change them only alongside
+# download.sh. download.sh produces every file READY-TO-USE (FASTA+faidx+index, normalized
+# ClinVar, extracted VEP cache); wgs does no downloading or prep of its own.
+fasta         = "reference/GRCh38_no_alt_analysis_set.fa"      # +.fai sidecar (chr-prefixed, DESIGN §9)
+mmi           = "reference/GRCh38.sr.mmi"                      # minimap2 short-read index
+bwa           = "reference/GRCh38_no_alt_analysis_set.fa.bwt"  # bwa index (optional accuracy run)
+vep_cache_dir = "vep"          # VEP --dir_cache; holds homo_sapiens/<release>_<assembly>/
+vep_release   = 115            # latest Ensembl indexed cache available (116 not yet published)
+vep_assembly  = "GRCh38"
+clinvar       = "clinvar/clinvar_GRCh38.vcf.gz"   # chr-renamed + normalized by download.sh
+# gnomAD v4.1: full per-chromosome sites VCFs (all 240 INFO fields — the complete archive). The
+# annotate stage reads them one chromosome at a time and pulls EVERY field in (prefixed gnomADg_).
+gnomad_dir    = "gnomad/v4.1/genomes"
+gnomad_file   = "gnomad.genomes.v4.1.sites.{chrom}.vcf.bgz"
+use_gnomad    = true   # set false to annotate ClinVar-only (e.g. when the drive is unplugged)
+
+[deepvariant]
+# The Lambda-Biolab macOS-ARM64-Metal build's README documents install via the maintainer's
+# personal Homebrew tap "antomicblitz/deepvariant" (tap name differs from the repo org name --
+# CONFIRM you trust this source before tapping; the agent will not auto-tap an unverified source).
+# After tap+install: `deepvariant-download-model WGS` (converts to CoreML, ~4 min).
+brew_tap = "antomicblitz/deepvariant"
+model_type = "WGS"
+
+[tools]
+# VEP is built from source (not brew-installable on Apple Silicon). Invoked as:
+#   perl <root>/<vep_dir>/vep  — absolute path is required (system Perl is hardened).
+vep_dir = "ensembl-vep"
+# brew xz provides lzma.h; needed when (re)building VEP's bundled htslib.
+homebrew_prefix = "/opt/homebrew"
+
+# ---- Samples -----------------------------------------------------------------
+# key  = unique token embedded in every output path
+# entry = first stage in this sample's plan ("align" = full fastq pipeline;
+#         "annotate" = start from a provided VCF, annotate-only)
+
+[[samples]]
+name    = "Keoni (minimap2)"
+key     = "Keoni.minimap2"
+entry   = "align"
+aligner = "minimap2"
+r1      = "fq/KeoniGandall-SQ4L6323-30x-WGS-Sequencing_com-06-03-25.1.fq.gz"
+r2      = "fq/KeoniGandall-SQ4L6323-30x-WGS-Sequencing_com-06-03-25.2.fq.gz"
+
+[[samples]]
+name    = "Keoni (bwa)"
+key     = "Keoni.bwa"
+entry   = "align"
+aligner = "bwa"
+r1      = "fq/KeoniGandall-SQ4L6323-30x-WGS-Sequencing_com-06-03-25.1.fq.gz"
+r2      = "fq/KeoniGandall-SQ4L6323-30x-WGS-Sequencing_com-06-03-25.2.fq.gz"
+
+[[samples]]
+name    = "Jonathan"
+key     = "Jonathan"
+entry   = "annotate"
+raw_vcf = "vcf/JonathanWallis.vcf.gz"
+
+[[samples]]
+name    = "Rachel"
+key     = "Rachel"
+entry   = "annotate"
+raw_vcf = "vcf/RachelWallis.vcf.gz"

@@ -1,0 +1,34 @@
+# ── WGS pipeline repo: track CODE + DOCS only. ────────────────────────────────
+# Everything large lives outside git: sequence data, reference databases (on the
+# external drive — see download.sh / [db].root), built tools, and every pipeline
+# intermediate/output (all resumable & regenerable from the tracked code).
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Reference databases — never in-repo; they live on the drive prepared by download.sh.
+# `ref/` is the legacy local copy, superseded by the --db drive model.
+ref/
+
+# Pipeline inputs (FASTQ / DRAGEN VCFs) — large data, supplied per-machine.
+fq/
+vcf/
+
+# Pipeline intermediates & outputs — regenerable by `wgs run`.
+align/
+work/
+annot/
+report/
+logs/
+
+# Tools built from source on the host.
+ensembl-vep/
+
+# Stage bookkeeping: success markers, locks, --force archives.
+*.meta.json
+*.lock
+*.lock-*
+.lock-*/
+*.bak-*
